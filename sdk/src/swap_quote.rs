@@ -1,14 +1,16 @@
 //! Exact-in quote of the program's `swap` over borrowed account data, read in place. It replays
 //! the taker walk of Bonasa-Tech/manifest c4082019, the build verified on mainnet.
 
-use hypertree::{DataIndex, HyperTreeValueIteratorTrait, get_helper};
+use bytemuck::Pod;
+use hypertree::{DataIndex, NIL, RBTREE_OVERHEAD_BYTES};
 use solana_program_error::ProgramError;
+use solana_pubkey::Pubkey;
 
 use crate::{
     quantities::{BaseAtoms, GlobalAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
     state::{
-        BooksideReadOnly, DynamicAccount, GlobalFixed, GlobalRef, MarketFixed, MarketRef,
-        RestingOrder, get_global_trader_deposit,
+        ClaimedSeat, DynamicAccount, GlobalDeposit, GlobalFixed, GlobalTrader, MarketFixed,
+        MarketRef, RestingOrder,
     },
     validation::ManifestAccount,
 };
@@ -24,12 +26,30 @@ pub struct SwapGlobal<'a> {
 
 impl<'a> SwapGlobal<'a> {
     pub fn new(data: &'a [u8], transfer_blocked: bool) -> Result<Self, ProgramError> {
-        let GlobalRef { fixed, dynamic } = global_ref(data)?;
+        let (fixed, dynamic) = split_fixed::<GlobalFixed>(data)?;
         Ok(Self {
             fixed,
             dynamic,
             transfer_blocked,
         })
+    }
+
+    /// The trader's global balance, `None` without a global seat (never claimed, or evicted).
+    fn deposit_atoms(&self, trader: &Pubkey) -> Result<Option<GlobalAtoms>, ProgramError> {
+        let mut nodes = Nodes::new(self.dynamic);
+        let mut index: DataIndex = self.fixed.get_global_traders_root_index();
+        while index != NIL {
+            let global_trader: &GlobalTrader = nodes.value(index)?;
+            index = match global_trader.get_trader().cmp(trader) {
+                std::cmp::Ordering::Greater => nodes.link(index, LEFT)?,
+                std::cmp::Ordering::Less => nodes.link(index, RIGHT)?,
+                std::cmp::Ordering::Equal => {
+                    let deposit: &GlobalDeposit = nodes.value(global_trader.get_deposit_index())?;
+                    return Ok(Some(deposit.get_balance_atoms()));
+                }
+            };
+        }
+        Ok(None)
     }
 }
 
@@ -53,21 +73,95 @@ impl SwapFill {
 
 /// The market in `data`, a market account's data.
 pub fn market_ref(data: &[u8]) -> Result<MarketRef<'_>, ProgramError> {
-    let (fixed, dynamic) = data
-        .split_at_checked(size_of::<MarketFixed>())
-        .ok_or(ProgramError::InvalidAccountData)?;
-    let fixed: &MarketFixed = get_helper::<MarketFixed>(fixed, 0_u32);
-    fixed.verify_discriminant()?;
+    let (fixed, dynamic) = split_fixed::<MarketFixed>(data)?;
     Ok(MarketRef { fixed, dynamic })
 }
 
-fn global_ref(data: &[u8]) -> Result<GlobalRef<'_>, ProgramError> {
+fn split_fixed<T: Pod + ManifestAccount>(data: &[u8]) -> Result<(&T, &[u8]), ProgramError> {
     let (fixed, dynamic) = data
-        .split_at_checked(size_of::<GlobalFixed>())
+        .split_at_checked(size_of::<T>())
         .ok_or(ProgramError::InvalidAccountData)?;
-    let fixed: &GlobalFixed = get_helper::<GlobalFixed>(fixed, 0_u32);
+    let fixed: &T =
+        bytemuck::try_from_bytes(fixed).map_err(|_| ProgramError::InvalidAccountData)?;
     fixed.verify_discriminant()?;
-    Ok(GlobalRef { fixed, dynamic })
+    Ok((fixed, dynamic))
+}
+
+const LEFT: usize = 0;
+const RIGHT: usize = 4;
+const PARENT: usize = 8;
+
+/// Bounds-checked reads of hypertree nodes, so malformed account data fails the quote rather than
+/// panicking, and a cycle in its links runs out of reads rather than looping forever.
+struct Nodes<'a> {
+    data: &'a [u8],
+    reads_left: usize,
+}
+
+impl<'a> Nodes<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        // A full in-order walk reads each node's links a few times; a node is at least 16 bytes.
+        Self {
+            data,
+            reads_left: data.len() / 4 + 16,
+        }
+    }
+
+    fn bytes(
+        &mut self,
+        index: DataIndex,
+        offset: usize,
+        len: usize,
+    ) -> Result<&'a [u8], ProgramError> {
+        self.reads_left = self
+            .reads_left
+            .checked_sub(1)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        let start = (index as usize)
+            .checked_add(offset)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        start
+            .checked_add(len)
+            .and_then(|end| self.data.get(start..end))
+            .ok_or(ProgramError::InvalidAccountData)
+    }
+
+    fn link(&mut self, index: DataIndex, field: usize) -> Result<DataIndex, ProgramError> {
+        let bytes = self.bytes(index, field, size_of::<DataIndex>())?;
+        let mut link = [0; size_of::<DataIndex>()];
+        link.copy_from_slice(bytes);
+        Ok(DataIndex::from_le_bytes(link))
+    }
+
+    fn value<T: Pod>(&mut self, index: DataIndex) -> Result<&'a T, ProgramError> {
+        let bytes = self.bytes(index, RBTREE_OVERHEAD_BYTES, size_of::<T>())?;
+        bytemuck::try_from_bytes(bytes).map_err(|_| ProgramError::InvalidAccountData)
+    }
+
+    /// `RedBlackTreeReadOnly::get_next_lower_index`: the next order in a bookside walk.
+    fn next_lower(&mut self, index: DataIndex, root: DataIndex) -> Result<DataIndex, ProgramError> {
+        let left = self.link(index, LEFT)?;
+        if left != NIL {
+            let mut current = left;
+            loop {
+                let right = self.link(current, RIGHT)?;
+                if right == NIL {
+                    return Ok(current);
+                }
+                current = right;
+            }
+        }
+        let mut current = index;
+        let mut parent = self.link(index, PARENT)?;
+        while current != root {
+            if self.link(parent, LEFT)? != current {
+                break;
+            }
+            current = parent;
+            parent = self.link(parent, PARENT)?;
+        }
+        Ok(if current == root { NIL } else { parent })
+    }
 }
 
 /// Global atoms taken from each maker's deposit so far, as the program reduces it fill by fill.
@@ -102,19 +196,18 @@ impl<'a> DynamicAccount<&'a MarketFixed, &'a [u8]> {
     ) -> Result<SwapFill, ProgramError> {
         // The taker bids when it brings quote, and then matches the asks.
         let is_bid: bool = !is_base_in;
-        let book: BooksideReadOnly = if is_bid {
-            BooksideReadOnly::new(
-                self.dynamic,
+        let (root_index, mut maker_order_index) = if is_bid {
+            (
                 self.fixed.get_asks_root_index(),
                 self.fixed.get_asks_best_index(),
             )
         } else {
-            BooksideReadOnly::new(
-                self.dynamic,
+            (
                 self.fixed.get_bids_root_index(),
                 self.fixed.get_bids_best_index(),
             )
         };
+        let mut nodes = Nodes::new(self.dynamic);
         let (mut remaining_base_atoms, mut remaining_quote_atoms) = if is_bid {
             (BaseAtoms::ZERO, Some(QuoteAtoms::new(in_atoms)))
         } else {
@@ -123,7 +216,10 @@ impl<'a> DynamicAccount<&'a MarketFixed, &'a [u8]> {
 
         let mut global_atoms_used = GlobalAtomsUsed::default();
         let mut fill = SwapFill::default();
-        for (_, maker_order) in book.iter::<RestingOrder>() {
+        while maker_order_index != NIL {
+            let maker_order: &RestingOrder = nodes.value(maker_order_index)?;
+            maker_order_index = nodes.next_lower(maker_order_index, root_index)?;
+
             let taker_exhausted = match remaining_quote_atoms {
                 Some(quote_atoms) => quote_atoms == QuoteAtoms::ZERO,
                 None => remaining_base_atoms == BaseAtoms::ZERO,
@@ -169,16 +265,8 @@ impl<'a> DynamicAccount<&'a MarketFixed, &'a [u8]> {
                     quote_atoms_traded.as_u64()
                 });
                 let maker_index: DataIndex = maker_order.get_trader_index();
-                let maker = &crate::state::get_helper_seat(self.dynamic, maker_index)
-                    .get_value()
-                    .trader;
-                let Some(deposit_atoms) = get_global_trader_deposit(
-                    GlobalRef {
-                        fixed: global.fixed,
-                        dynamic: global.dynamic,
-                    },
-                    maker,
-                ) else {
+                let maker: &ClaimedSeat = nodes.value(maker_index)?;
+                let Some(deposit_atoms) = global.deposit_atoms(&maker.trader)? else {
                     continue;
                 };
                 let used: GlobalAtoms = global_atoms_used.get(maker_index);
@@ -249,10 +337,10 @@ impl MintTransferRules {
         if data.len() == MINT_LEN {
             return Ok(rules);
         }
-        if data.len() <= ACCOUNT_LEN || data[ACCOUNT_LEN] != ACCOUNT_TYPE_MINT {
+        if data.get(ACCOUNT_LEN) != Some(&ACCOUNT_TYPE_MINT) {
             return Err(ProgramError::InvalidAccountData);
         }
-        let mut extensions: &[u8] = &data[ACCOUNT_LEN + 1..];
+        let mut extensions: &[u8] = data.get(ACCOUNT_LEN + 1..).unwrap_or_default();
         while let [type_0, type_1, length_0, length_1, rest @ ..] = extensions {
             let extension_type = u16::from_le_bytes([*type_0, *type_1]);
             if extension_type == 0 {
@@ -284,7 +372,7 @@ impl MintTransferRules {
                 }
                 _ => {}
             }
-            extensions = &rest[length..];
+            extensions = rest.get(length..).unwrap_or_default();
         }
         Ok(rules)
     }

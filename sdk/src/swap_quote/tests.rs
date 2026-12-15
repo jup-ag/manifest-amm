@@ -360,3 +360,110 @@ mod mint {
         assert!(MintTransferRules::from_token_2022_mint(&data, 0).is_err());
     }
 }
+
+mod malformed {
+    use super::*;
+
+    fn book() -> (Vec<u8>, Vec<u8>) {
+        let makers = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let bids = [
+            limit(0, (3, 0), 10),
+            global(1, (25, -1), 10),
+            global(0, (2, 0), 10),
+            limit(1, (15, -1), 10),
+            limit(0, (1, 0), 10),
+        ];
+        (
+            market_data(&makers, true, &bids),
+            global_data(&[(makers[0], 15), (makers[1], 1_000)]),
+        )
+    }
+
+    fn quote(market: &[u8], global: &[u8]) -> Result<SwapFill, ProgramError> {
+        quote_amount(market, global, 50)
+    }
+
+    fn quote_amount(market: &[u8], global: &[u8], in_atoms: u64) -> Result<SwapFill, ProgramError> {
+        let global = SwapGlobal::new(global, false)?;
+        market_ref(market)?.swap_exact_in_fill(true, in_atoms, Some(global), 0)
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    #[test]
+    fn truncated_accounts_fail_without_panicking() {
+        let (market, global) = book();
+        // 30 + 25 + 15 + 10: maker 0's global order needs 20 of its 15 deposit.
+        assert_eq!(quote(&market, &global).unwrap().quote_atoms.as_u64(), 80);
+        for len in 0..market.len() {
+            let _ = quote(&market[..len], &global);
+        }
+        for len in 0..global.len() {
+            let _ = quote(&market, &global[..len]);
+        }
+    }
+
+    #[test]
+    fn corrupt_links_and_values_fail_without_panicking_or_looping() {
+        let (market, global) = book();
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let (mut market, mut global) = (market.clone(), global.clone());
+            for _ in 0..1 + rng.next() % 4 {
+                let target: &mut Vec<u8> = if rng.next().is_multiple_of(4) {
+                    &mut global
+                } else {
+                    &mut market
+                };
+                let at = rng.next() as usize % target.len();
+                // Small values point links at other nodes, which is how a cycle forms.
+                target[at] = if rng.next().is_multiple_of(2) {
+                    rng.next() as u8
+                } else {
+                    (rng.next() % 6 * 16) as u8
+                };
+            }
+            let _ = quote(&market, &global);
+        }
+    }
+
+    #[test]
+    fn a_cycle_runs_out_of_reads() {
+        let (mut market, global) = book();
+        let fixed_len = size_of::<MarketFixed>();
+        // Each order node's left link points at itself.
+        let mut index = fixed_len + 2 * MARKET_BLOCK_SIZE;
+        while index < market.len() {
+            let own = ((index - fixed_len) as u32).to_le_bytes();
+            market[index..index + 4].copy_from_slice(&own);
+            index += MARKET_BLOCK_SIZE;
+        }
+        // A taker that never runs out keeps revisiting the best order until the reads run out.
+        assert_eq!(
+            quote_amount(&market, &global, u64::MAX / 2),
+            Err(ProgramError::InvalidAccountData)
+        );
+    }
+}
+
+#[test]
+fn a_walk_through_a_whole_large_book_stays_within_the_read_budget() {
+    // The budget is a quarter read per byte; a full walk costs about 8 reads per 80-byte order.
+    let maker = Pubkey::new_unique();
+    let orders: Vec<Order> = (1..=2_000).map(|price| limit(0, (price, 0), 1)).collect();
+    for is_bid in [true, false] {
+        let market = market_data(&[maker], is_bid, &orders);
+        let in_atoms = if is_bid { 10_000 } else { u64::MAX / 2 };
+        let (base, _) = fill(&market, is_bid, in_atoms, None, false, 0);
+        assert_eq!(base, 2_000);
+    }
+}

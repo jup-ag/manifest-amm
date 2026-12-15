@@ -112,6 +112,9 @@ impl GlobalFixed {
     pub fn get_mint(&self) -> &Pubkey {
         &self.mint
     }
+    pub(crate) fn get_global_traders_root_index(&self) -> DataIndex {
+        self.global_traders_root_index
+    }
     pub fn get_vault(&self) -> &Pubkey {
         &self.vault
     }
@@ -144,6 +147,12 @@ pub struct GlobalDeposit {
     /// in trades stay in the market.
     balance_atoms: GlobalAtoms,
     _padding: u64,
+}
+
+impl GlobalDeposit {
+    pub(crate) fn get_balance_atoms(&self) -> GlobalAtoms {
+        self.balance_atoms
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +201,12 @@ pub struct GlobalTrader {
 }
 
 impl GlobalTrader {
+    pub(crate) fn get_trader(&self) -> &Pubkey {
+        &self.trader
+    }
+    pub(crate) fn get_deposit_index(&self) -> DataIndex {
+        self.deposit_index
+    }
     pub fn new_empty(trader: &Pubkey, deposit_index: DataIndex) -> Self {
         GlobalTrader {
             trader: *trader,
@@ -222,12 +237,6 @@ impl std::fmt::Display for GlobalTrader {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.trader)
     }
-}
-
-/// The trader's global balance, `None` when the trader has no seat on the global (never had
-/// one, or was evicted). The program treats such a maker as unbacked even for a zero-atom fill.
-pub fn get_global_trader_deposit(global: GlobalRef<'_>, trader: &Pubkey) -> Option<GlobalAtoms> {
-    get_global_deposit(global.fixed, global.dynamic, trader).map(|deposit| deposit.balance_atoms)
 }
 
 fn get_global_deposit<'a>(

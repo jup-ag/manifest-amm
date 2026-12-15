@@ -80,8 +80,8 @@ impl From<bool> for PodBool {
 
 #[test]
 fn test_pod_bool() {
-    assert!((PodBool::from_bool(false).0 != 1));
-    assert!((PodBool::from(false).0 != 1));
+    assert_eq!(PodBool::from_bool(false).0 == 1, false);
+    assert_eq!(PodBool::from(false).0 == 1, false);
 }
 
 #[macro_export]

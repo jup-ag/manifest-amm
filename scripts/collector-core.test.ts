@@ -9,21 +9,34 @@
  */
 import * as assert from 'node:assert/strict';
 import { PublicKey } from '@solana/web3.js';
+import { type Instruction } from '@solana/kit';
 import {
   CLEAN_EXPIRY_BUFFER_SLOTS,
   GAS_DEPOSIT_LAMPORTS,
   MARKET_BLOCK_SIZE,
   MARKET_FIXED_SIZE,
+  admitSweepCandidates,
+  asSweepOnly,
   cleanBatchIsProfitable,
   cleanRaceErrorCode,
+  createMarketSweepInstruction,
   createUnbackedTracker,
+  describeSweepFailure,
   findCleanableOrders,
+  MAX_CONSECUTIVE_SWEEP_FAILURES,
+  instructionErrorIndex,
+  instructionErrorKind,
+  packInstructions,
   parseGlobalDeposits,
   planMarket,
   requiredGlobalAtoms,
   selectMarkets,
   selectStableUnbacked,
   sweepComputeUnits,
+  sweepWithIsolation,
+  sweepSelectionBreakdown,
+  topLevelComputeUse,
+  uncappedSweepComputeUnits,
   type CleanableOrder,
   type GlobalAccount,
   type MarketPlan,
@@ -89,9 +102,16 @@ function market(
   return result;
 }
 
-const planOf = (layout: number[], extraLamports = 0n): MarketPlan => {
+const planOf = (
+  layout: number[],
+  extraLamports = 0n,
+  relocate = true,
+): MarketPlan => {
   const data = market(layout, extraLamports);
-  const plan = planMarket({ pubkey: MARKET, lamports: data.lamports, data });
+  const plan = planMarket(
+    { pubkey: MARKET, lamports: data.lamports, data },
+    { relocate },
+  );
   assert.ok(plan !== null, 'expected a plan');
   return plan;
 };
@@ -108,35 +128,87 @@ function test(name: string, body: () => void): void {
   }
 }
 
+// The isolation logic is async (it simulates, then decides), so those tests
+// queue here and run after the synchronous ones. Still no RPC: the simulate
+// and send steps are injected.
+const asyncTests: { name: string; body: () => Promise<void> }[] = [];
+function asyncTest(name: string, body: () => Promise<void>): void {
+  asyncTests.push({ name, body });
+}
+async function runAsyncTests(): Promise<void> {
+  for (const { name, body } of asyncTests) {
+    try {
+      await body();
+      console.log(`ok - ${name}`);
+    } catch (error) {
+      failures += 1;
+      console.error(`FAIL - ${name}`);
+      console.error(error);
+    }
+  }
+}
+
 const O = NODE_TYPE_RESTING_ORDER;
 const S = NODE_TYPE_CLAIMED_SEAT;
 
 test('a packed market with a 5-block tail is cut to exactly 2 free blocks', () => {
   // The keep_count + 2 floor binds because there are no interior holes, so
-  // this is the 5 -> 2 case: three blocks of rent come back.
+  // this is the 5 -> 2 case: three blocks of rent come back and nothing needs
+  // to move, in either mode.
   const plan = planOf([O, O, O, O, O, 0, 0, 0, 0, 0]);
   assert.equal(plan.orders, 5);
   assert.equal(plan.freeTailBlocks, 5);
   assert.equal(plan.interiorHoles, 0);
+  assert.equal(plan.relocations, 0);
   assert.equal(plan.postSpace, MARKET_FIXED_SIZE + 7 * MARKET_BLOCK_SIZE);
   assert.equal(
-    plan.tailRentLamports,
+    plan.reclaimedRentLamports,
     BigInt(3 * MARKET_BLOCK_SIZE * LAMPORTS_PER_BYTE_YEAR_EXEMPT),
   );
 });
 
-test('interior holes survive a sweep because only relocation could gather them', () => {
-  // frontier dominates the floor here: the single tail block goes, the three
-  // holes between live blocks stay. This is why sweeping a large, churned
-  // market is almost pure fee collection.
-  const plan = planOf([O, 0, O, 0, O, 0, S, 0]);
-  assert.equal(plan.interiorHoles, 3);
-  assert.equal(plan.freeTailBlocks, 1);
-  assert.equal(plan.postSpace, MARKET_FIXED_SIZE + 7 * MARKET_BLOCK_SIZE);
+test('interior holes survive a sweep-only pass but are gathered by relocation', () => {
+  // Sweep-only: the frontier dominates the floor, the single tail block goes
+  // and the three holes between live blocks stay.
+  const sweepOnly = planOf([O, 0, O, 0, O, 0, S, 0], 0n, false);
+  assert.equal(sweepOnly.interiorHoles, 3);
+  assert.equal(sweepOnly.freeTailBlocks, 1);
+  assert.equal(sweepOnly.relocations, 0);
+  assert.equal(sweepOnly.postSpace, MARKET_FIXED_SIZE + 7 * MARKET_BLOCK_SIZE);
   assert.equal(
-    plan.tailRentLamports,
+    sweepOnly.reclaimedRentLamports,
     BigInt(MARKET_BLOCK_SIZE * LAMPORTS_PER_BYTE_YEAR_EXEMPT),
   );
+  // Relocation: the one live block above the live + 2 floor (the seat at
+  // index 6) moves down into a hole, so the account reaches the floor.
+  const relocating = planOf([O, 0, O, 0, O, 0, S, 0]);
+  assert.equal(relocating.relocations, 1);
+  assert.equal(relocating.postSpace, MARKET_FIXED_SIZE + 6 * MARKET_BLOCK_SIZE);
+  assert.equal(
+    relocating.reclaimedRentLamports,
+    BigInt(2 * MARKET_BLOCK_SIZE * LAMPORTS_PER_BYTE_YEAR_EXEMPT),
+  );
+});
+
+test('relocation budgets are exact: no node moves unless rent comes back', () => {
+  // The tail alone reaches the live + 2 floor, so relocation reclaims the
+  // block without moving anything - a pointless move would only invalidate a
+  // client's cached index.
+  const tailOnly = planOf([O, 0, O, 0, 0]);
+  assert.equal(tailOnly.relocations, 0);
+  assert.equal(tailOnly.postSpace, MARKET_FIXED_SIZE + 4 * MARKET_BLOCK_SIZE);
+  // Here sweep-only reclaims nothing (the frontier is the last block), while
+  // one relocation frees one block of rent.
+  const holeBound = planOf([O, 0, 0, 0, O]);
+  assert.equal(holeBound.relocations, 1);
+  assert.equal(holeBound.postSpace, MARKET_FIXED_SIZE + 4 * MARKET_BLOCK_SIZE);
+  assert.equal(
+    holeBound.reclaimedRentLamports,
+    BigInt(MARKET_BLOCK_SIZE * LAMPORTS_PER_BYTE_YEAR_EXEMPT),
+  );
+  const holeBoundSweepOnly = planOf([O, 0, 0, 0, O], 0n, false);
+  assert.equal(holeBoundSweepOnly.relocations, 0);
+  assert.equal(holeBoundSweepOnly.reclaimedRentLamports, 0n);
 });
 
 test('accrued excess above rent is counted, and a market at its minimum yields none', () => {
@@ -187,6 +259,81 @@ test('min-shrink targets tail tightening and drops fee-only markets', () => {
   });
   assert.equal(tightened.length, 1);
   assert.equal(tightened[0].freeTailBlocks, 5);
+});
+
+test('fill-filtered admission also admits markets on accrued fees alone', () => {
+  // Fees are paid on order placement, which emits no fill, so a market can
+  // hold revenue without ever entering the fill queue.
+  const floor = 100_000n;
+  const filledNoFees = { ...planOf([O, 0, 0]), pubkey: 'A'.repeat(43) };
+  const unfilledWithFees = {
+    ...planOf([O, 0, 0], 250_000n),
+    pubkey: 'B'.repeat(43),
+  };
+  const unfilledDust = {
+    ...planOf([O, 0, 0], 99_999n),
+    pubkey: 'C'.repeat(43),
+  };
+  const { candidates, filled, feeAdmitted } = admitSweepCandidates(
+    [filledNoFees, unfilledWithFees, unfilledDust],
+    new Set([filledNoFees.pubkey]),
+    floor,
+  );
+  assert.deepEqual(
+    candidates.map((plan) => plan.pubkey),
+    [filledNoFees.pubkey, unfilledWithFees.pubkey],
+  );
+  assert.equal(filled, 1);
+  assert.equal(feeAdmitted, 1);
+});
+
+test('a filled market holding fees counts as filled, not fee-admitted', () => {
+  const plan = { ...planOf([O, 0, 0], 250_000n), pubkey: 'D'.repeat(43) };
+  const { candidates, filled, feeAdmitted } = admitSweepCandidates(
+    [plan],
+    new Set([plan.pubkey]),
+    100_000n,
+  );
+  assert.equal(candidates.length, 1);
+  assert.equal(filled, 1);
+  assert.equal(feeAdmitted, 0);
+});
+
+test('the selection breakdown names why each candidate was passed over', () => {
+  const qualified = planOf([O, 0, 0], 500_000n);
+  const expands = planOf([O, O, O], 500_000n);
+  // An interior hole between live blocks and a tail already at the frontier's
+  // floor: a fill freed a block, but nothing is truncatable and no fees
+  // accrued.
+  const nothing = planOf([O, 0, O, 0]);
+  const belowFloor = planOf([O, 0, 0], 10n);
+  assert.deepEqual(
+    sweepSelectionBreakdown([qualified, expands, nothing, belowFloor], {
+      minRecoveryLamports: 100_000n,
+      minShrinkBlocks: 0,
+    }),
+    {
+      qualified: 1,
+      expands: 1,
+      nothingRecoverable: 1,
+      belowFloor: 1,
+      underMinShrink: 0,
+    },
+  );
+  // Tail-tighten mode reclassifies the fee-only market as under min-shrink.
+  assert.deepEqual(
+    sweepSelectionBreakdown([qualified], {
+      minRecoveryLamports: 100_000n,
+      minShrinkBlocks: 3,
+    }),
+    {
+      qualified: 0,
+      expands: 0,
+      nothingRecoverable: 0,
+      belowFloor: 0,
+      underMinShrink: 1,
+    },
+  );
 });
 
 test('selection honours the dust floor and orders by recovery', () => {
@@ -549,6 +696,43 @@ test('a clean batch must out-earn the signature it needs', () => {
   assert.equal(cleanBatchIsProfitable(0, true), false);
 });
 
+test('the sweep instruction carries the plan exact relocation budget', () => {
+  const SYSTEM = '11111111111111111111111111111111';
+  const plan = {
+    ...planOf([O, 0, 0, 0, O]),
+    pubkey: SYSTEM,
+    baseVault: SYSTEM,
+    quoteVault: SYSTEM,
+  };
+  assert.equal(plan.relocations, 1);
+  const instruction = createMarketSweepInstruction(
+    plan,
+    new PublicKey(SYSTEM),
+    SYSTEM,
+    SYSTEM,
+  );
+  const data = instruction.data!;
+  assert.equal(data.length, 9);
+  const view = new DataView(data.buffer, data.byteOffset);
+  assert.equal(view.getUint32(1, true), 1, 'relocation budget');
+  assert.equal(view.getUint32(5, true), 0, 'seats stay zero');
+});
+
+test('packing splits a batch when compute estimates would exceed the cap', () => {
+  // The measure stub reports every candidate as tiny, so only the compute
+  // estimate can force the split here.
+  const stub = { data: new Uint8Array() } as unknown as Instruction;
+  const batches = packInstructions(
+    ['a', 'b', 'c'],
+    () => stub,
+    19,
+    () => 100,
+    () => 600_000,
+    1_400_000,
+  );
+  assert.deepEqual(batches, [['a', 'b'], ['c']]);
+});
+
 test('sweep compute scales with account size', () => {
   const small = sweepComputeUnits(planOf([O, O, 0, 0]));
   const large = sweepComputeUnits(
@@ -557,8 +741,247 @@ test('sweep compute scales with account size', () => {
   assert.ok(large > small, `${large} should exceed ${small}`);
 });
 
-if (failures > 0) {
-  console.error(`${failures} test(s) failed`);
-  process.exit(1);
-}
-console.log('all core collection tests passed');
+test('a relocating sweep is budgeted for the seat-tree rebuild it triggers', () => {
+  // Same market, same bytes: the only difference is the relocation budget, and
+  // any nonzero budget makes the processor rebuild the seat tree from every
+  // survivor. Budgeting both the same is what sent batches over their limit.
+  const layout = [0, 0, 0, ...new Array(40).fill(S)];
+  const relocating = planOf(layout);
+  const sweepOnly = planOf(layout, 0n, false);
+  assert.equal(relocating.relocations, 1);
+  assert.equal(sweepOnly.relocations, 0);
+  assert.ok(
+    sweepComputeUnits(relocating) > sweepComputeUnits(sweepOnly) + 20_000,
+    `${sweepComputeUnits(relocating)} should exceed ${sweepComputeUnits(sweepOnly)} by the rebuild`,
+  );
+});
+
+test('a market whose rebuild cannot share a transaction is flagged for its own', () => {
+  // 1,800 seats: the rebuild alone is over a million CU, so this market cannot
+  // share a budget with anything. It keeps its relocation - alone at the
+  // ceiling it may well fit, and the simulation decides - but is flagged so
+  // the packer gives it the whole transaction.
+  const plan = planOf([0, 0, 0, ...new Array(1_800).fill(S)]);
+  assert.equal(plan.relocations, 1, 'relocation kept');
+  assert.ok(plan.needsOwnTransaction, 'packed alone');
+  assert.ok(uncappedSweepComputeUnits(plan) > 1_400_000);
+  assert.equal(sweepComputeUnits(plan), 1_400_000, 'budgeted at the ceiling');
+  // A market small enough to share keeps its relocation and its flag clear.
+  const modest = planOf([0, 0, 0, ...new Array(40).fill(S)]);
+  assert.equal(modest.needsOwnTransaction, false);
+});
+
+test('the sweep-only fallback matches planning the same market without relocation', () => {
+  // The fallback is derived from the plan, not re-read from the account, so it
+  // has to agree with the planner on every field a sweep uses.
+  for (const layout of [
+    [0, 0, 0, ...new Array(40).fill(S)],
+    [O, 0, O, 0, O, 0, S, 0],
+    [O, O, O, 0, 0, 0, 0],
+    [S, 0, 0, O, 0, S, 0, 0, O],
+  ]) {
+    const fallback = asSweepOnly(planOf(layout, 7_777n));
+    const planned = planOf(layout, 7_777n, false);
+    assert.deepEqual(
+      {
+        relocations: fallback.relocations,
+        postSpace: fallback.postSpace,
+        reclaimed: fallback.reclaimedRentLamports,
+        recovered: fallback.recoveredLamports,
+      },
+      {
+        relocations: planned.relocations,
+        postSpace: planned.postSpace,
+        reclaimed: planned.reclaimedRentLamports,
+        recovered: planned.recoveredLamports,
+      },
+      `layout ${layout.join('')}`,
+    );
+  }
+  // Already sweep-only: unchanged, and the same object is fine to return.
+  const sweepOnly = planOf([O, O, 0, 0, 0], 0n, false);
+  assert.deepEqual(asSweepOnly(sweepOnly), sweepOnly);
+});
+
+test('per-leg compute is read from the logs, skipping CPI frames', () => {
+  const use = topLevelComputeUse([
+    'Program MNFST invoke [1]',
+    'Program MNFST consumed 7873 of 1389400 compute units',
+    'Program MNFST success',
+    'Program MNFST invoke [1]',
+    'Program Tokenkeg invoke [2]',
+    'Program Tokenkeg consumed 4645 of 1300000 compute units',
+    'Program Tokenkeg success',
+    'Program MNFST consumed 1235136 of 1374146 compute units',
+    'Program MNFST failed: exceeded CUs meter at BPF instruction',
+  ]);
+  assert.deepEqual(use, [
+    { consumed: 7873, budget: 1389400 },
+    { consumed: 1235136, budget: 1374146 },
+  ]);
+});
+
+test('a failed sweep names the market, the leg and the compute it ran out of', () => {
+  const plans = [
+    planOf([O, O, O, 0, 0, 0]),
+    planOf([0, 0, 0, ...new Array(40).fill(S)]),
+  ];
+  const message = describeSweepFailure(plans, 1_000_000, {
+    err: { InstructionError: [1, 'ProgramFailedToComplete'] },
+    unitsConsumed: 999_000,
+    logs: [
+      'Program MNFST invoke [1]',
+      'Program MNFST consumed 7873 of 1000000 compute units',
+      'Program MNFST success',
+      'Program MNFST invoke [1]',
+      'Program MNFST failed: exceeded CUs meter at BPF instruction',
+    ],
+  });
+  assert.ok(message.includes('leg 1 of 2'), message);
+  assert.ok(message.includes('ProgramFailedToComplete'), message);
+  assert.ok(message.includes('ran out of compute'), message);
+  assert.ok(message.includes('40 seats'), message);
+  assert.ok(message.includes('<-- failed here'), message);
+  assert.ok(message.includes('not reached'), message);
+  assert.equal(instructionErrorIndex({ InstructionError: [3, 'X'] }), 3);
+  assert.equal(
+    instructionErrorKind({ InstructionError: [3, { Custom: 21 }] }),
+    'Custom(21)',
+  );
+});
+
+/**
+ * A fake sweep sender. `failing` names the markets whose simulation fails
+ * WHENEVER they appear in a batch, which is how an under-budgeted leg behaves:
+ * it kills whatever transaction it is in. Records every send.
+ */
+const fakeSweeper = (
+  failing: ReadonlySet<string>,
+  options: { failSends?: boolean } = {},
+) => {
+  const sent: MarketPlan[][] = [];
+  const simulated: MarketPlan[][] = [];
+  return {
+    sent,
+    simulated,
+    deps: {
+      budgetOf: (plans: readonly MarketPlan[]) =>
+        plans.reduce((sum, plan) => sum + sweepComputeUnits(plan), 0),
+      simulate: async (plans: readonly MarketPlan[]) => {
+        simulated.push([...plans]);
+        const bad = plans.findIndex(
+          (plan) => failing.has(plan.pubkey) && plan.relocations > 0,
+        );
+        return bad === -1
+          ? { err: null }
+          : {
+              err: { InstructionError: [bad, 'ProgramFailedToComplete'] },
+              unitsConsumed: 1,
+            };
+      },
+      send: async (plans: readonly MarketPlan[]) => {
+        if (options.failSends === true) throw new Error('send blew up');
+        sent.push([...plans]);
+        return `sig${sent.length}`;
+      },
+      shouldStop: () => false,
+    },
+  };
+};
+
+/** `planOf` with a distinct pubkey, so a batch can be reasoned about. */
+const named = (pubkey: string, layout: number[]): MarketPlan => ({
+  ...planOf(layout, 1_000_000n),
+  pubkey,
+});
+
+asyncTest(
+  'a failing leg is isolated and the rest of the batch still lands',
+  async () => {
+    // Three cheap markets and one that cannot pay for its relocation. Before
+    // this, the batch threw and the whole pass ended; now the three land.
+    const good = ['A', 'B', 'C'].map((id) => named(id, [O, O, O, 0, 0, 0]));
+    const bad = named('BAD', [0, 0, 0, ...new Array(40).fill(S)]);
+    const sweeper = fakeSweeper(new Set(['BAD']));
+    const out = await sweepWithIsolation([[...good, bad]], sweeper.deps);
+    assert.deepEqual(
+      sweeper.sent.map((batch) => batch.map((plan) => plan.pubkey)),
+      [['BAD'], ['A', 'B', 'C']],
+      'the bad market goes out sweep-only, the good ones together',
+    );
+    assert.deepEqual(
+      out.downgraded.map((plan) => plan.pubkey),
+      ['BAD'],
+    );
+    assert.deepEqual(out.skipped, []);
+    assert.equal(out.swept.length, 4, 'every market was swept');
+    assert.equal(out.stoppedEarly, false);
+  },
+);
+
+asyncTest(
+  'a market that fails even sweep-only is skipped, not fatal',
+  async () => {
+    const good = named('A', [O, O, O, 0, 0, 0]);
+    const bad = named('BAD', [0, 0, 0, ...new Array(40).fill(S)]);
+    // Fails with or without relocation: the fake treats relocations === 0 as
+    // passing, so force it by failing every batch containing BAD.
+    const sweeper = fakeSweeper(new Set(['BAD', 'A']));
+    const stubborn = {
+      ...sweeper.deps,
+      simulate: async (plans: readonly MarketPlan[]) =>
+        plans.some((plan) => plan.pubkey === 'BAD')
+          ? { err: { InstructionError: [0, 'ProgramFailedToComplete'] } }
+          : { err: null },
+    };
+    const out = await sweepWithIsolation([[bad, good]], stubborn);
+    assert.deepEqual(
+      sweeper.sent.map((batch) => batch.map((plan) => plan.pubkey)),
+      [['A']],
+      'the healthy market still lands',
+    );
+    assert.deepEqual(
+      out.skipped.map(({ plan }) => plan.pubkey),
+      ['BAD'],
+    );
+    assert.equal(out.stoppedEarly, false);
+  },
+);
+
+asyncTest(
+  'repeated failures stop the sweep instead of burning the pass',
+  async () => {
+    const batches = Array.from({ length: 8 }, (_, i) => [
+      named(`M${i}`, [O, O, O, 0, 0, 0]),
+    ]);
+    const out = await sweepWithIsolation(batches, {
+      ...fakeSweeper(new Set()).deps,
+      simulate: async () => ({ err: { InstructionError: [0, 'Custom'] } }),
+    });
+    assert.equal(out.swept.length, 0);
+    assert.equal(out.skipped.length, MAX_CONSECUTIVE_SWEEP_FAILURES);
+    assert.ok(out.stoppedEarly, 'gave up rather than trying all eight');
+  },
+);
+
+asyncTest(
+  'a send that throws leaves the market for the next pass',
+  async () => {
+    const plan = named('A', [O, O, O, 0, 0, 0]);
+    const sweeper = fakeSweeper(new Set(), { failSends: true });
+    const out = await sweepWithIsolation([[plan]], sweeper.deps);
+    assert.deepEqual(out.swept, []);
+    assert.deepEqual(
+      out.skipped.map(({ plan: p, reason }) => [p.pubkey, reason]),
+      [['A', 'send failed']],
+    );
+  },
+);
+
+runAsyncTests().then(() => {
+  if (failures > 0) {
+    console.error(`${failures} test(s) failed`);
+    process.exit(1);
+  }
+  console.log('all core collection tests passed');
+});

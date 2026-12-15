@@ -1,4 +1,5 @@
 use crate::{processors::deposit::WrapperDepositParams, ManifestWrapperInstruction};
+use borsh::BorshSerialize;
 use manifest::validation::get_vault_address;
 use solana_program::{
     instruction::{AccountMeta, Instruction},
@@ -26,10 +27,13 @@ pub fn deposit_instruction(
             AccountMeta::new(token_program, false),
             AccountMeta::new(*wrapper_state, false),
             AccountMeta::new(*mint, false),
+            // Lets the deposit restore a seat defrag reclaimed.
+            AccountMeta::new_readonly(solana_sdk_ids::system_program::id(), false),
         ],
         data: [
             ManifestWrapperInstruction::Deposit.to_vec(),
-            borsh::to_vec(&WrapperDepositParams::new(amount_atoms))
+            WrapperDepositParams::new(amount_atoms)
+                .try_to_vec()
                 .unwrap(),
         ]
         .concat(),

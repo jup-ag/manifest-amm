@@ -2,6 +2,7 @@ use crate::{
     program::{global_deposit::GlobalDepositParams, ManifestInstruction},
     validation::{get_global_address, get_global_vault_address},
 };
+use borsh::BorshSerialize;
 use solana_program::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
@@ -32,7 +33,7 @@ pub fn global_evict_instruction(
         ],
         data: [
             ManifestInstruction::GlobalEvict.to_vec(),
-            borsh::to_vec(&GlobalDepositParams::new(num_atoms)).unwrap(),
+            GlobalDepositParams::new(num_atoms).try_to_vec().unwrap(),
         ]
         .concat(),
     }

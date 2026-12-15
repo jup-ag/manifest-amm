@@ -904,8 +904,8 @@ mod test {
     #[test]
     fn test_cmp_trader() {
         // Just use token program ids since those have known sort order.
-        let global_trader1: GlobalTrader = GlobalTrader::new_empty(&spl_token_interface::id(), NIL);
-        let global_trader2: GlobalTrader = GlobalTrader::new_empty(&spl_token_2022_interface::id(), NIL);
+        let global_trader1: GlobalTrader = GlobalTrader::new_empty(&spl_token::id(), NIL);
+        let global_trader2: GlobalTrader = GlobalTrader::new_empty(&spl_token_2022::id(), NIL);
         assert!(global_trader1 < global_trader2);
         assert!(global_trader1 != global_trader2);
     }

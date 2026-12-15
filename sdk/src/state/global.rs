@@ -9,7 +9,6 @@ use std::cmp::Ordering;
 
 use crate::{
     constants::GLOBAL_FIXED_DISCRIMINANT,
-    get_global_address, get_global_vault_address,
     quantities::GlobalAtoms,
     require,
     state::{DerefOrBorrow, DynamicAccount},
@@ -88,9 +87,10 @@ pub struct GlobalFixed {
 unsafe impl Get for GlobalFixed {}
 
 impl GlobalFixed {
+    #[cfg(feature = "offchain")]
     pub fn new_empty(mint: &Pubkey) -> Self {
-        let (vault, vault_bump) = get_global_vault_address(mint);
-        let (_, global_bump) = get_global_address(mint);
+        let (vault, vault_bump) = crate::get_global_vault_address(mint);
+        let (_, global_bump) = crate::get_global_address(mint);
         GlobalFixed {
             discriminant: GLOBAL_FIXED_DISCRIMINANT,
             mint: *mint,
@@ -222,6 +222,12 @@ impl std::fmt::Display for GlobalTrader {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{}", self.trader)
     }
+}
+
+/// The trader's global balance, `None` when the trader has no seat on the global (never had
+/// one, or was evicted). The program treats such a maker as unbacked even for a zero-atom fill.
+pub fn get_global_trader_deposit(global: GlobalRef<'_>, trader: &Pubkey) -> Option<GlobalAtoms> {
+    get_global_deposit(global.fixed, global.dynamic, trader).map(|deposit| deposit.balance_atoms)
 }
 
 fn get_global_deposit<'a>(

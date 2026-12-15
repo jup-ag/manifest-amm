@@ -1,22 +1,26 @@
 use bytemuck::{Pod, Zeroable};
-use hypertree::{
-    DataIndex, FreeListNode, Get, HyperTreeValueIteratorTrait, NIL, RBNode, RedBlackTreeReadOnly,
-    get_helper,
-};
+use hypertree::{DataIndex, FreeListNode, Get, NIL, RBNode, RedBlackTreeReadOnly, get_helper};
 use solana_program_error::{ProgramError, ProgramResult};
 use solana_pubkey::Pubkey;
-use std::collections::HashMap;
 
 use crate::{
-    TypeName, can_back_order,
+    TypeName,
     constants::MARKET_FIXED_DISCRIMINANT,
-    quantities::{BaseAtoms, GlobalAtoms, QuoteAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
+    quantities::QuoteAtoms,
     require,
-    state::{
-        ClaimedSeat, DerefOrBorrow, DynamicAccount,
-        resting_order::{OrderType, RestingOrder},
+    state::{ClaimedSeat, DerefOrBorrow, DynamicAccount, resting_order::RestingOrder},
+    validation::ManifestAccount,
+};
+#[cfg(feature = "offchain")]
+use {
+    crate::{
+        can_back_order,
+        quantities::{BaseAtoms, GlobalAtoms, QuoteAtomsPerBaseAtom, WrapperU64},
+        state::resting_order::OrderType,
+        validation::GlobalTradeAccounts,
     },
-    validation::{GlobalTradeAccounts, ManifestAccount},
+    hypertree::HyperTreeValueIteratorTrait,
+    std::collections::HashMap,
 };
 
 #[repr(C, packed)]
@@ -143,6 +147,24 @@ impl MarketFixed {
     pub(crate) fn get_asks_best_index(&self) -> DataIndex {
         self.asks_best_index
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        claimed_seats_root_index: DataIndex,
+        (bids_root_index, bids_best_index): (DataIndex, DataIndex),
+        (asks_root_index, asks_best_index): (DataIndex, DataIndex),
+    ) -> Self {
+        MarketFixed {
+            discriminant: MARKET_FIXED_DISCRIMINANT,
+            claimed_seats_root_index,
+            bids_root_index,
+            bids_best_index,
+            asks_root_index,
+            asks_best_index,
+            free_list_head_index: NIL,
+            ..Default::default()
+        }
+    }
 }
 
 pub type BooksideReadOnly<'a> = RedBlackTreeReadOnly<'a, RestingOrder>;
@@ -193,6 +215,7 @@ impl<Fixed: DerefOrBorrow<MarketFixed>, Dynamic: DerefOrBorrow<[u8]>>
         free_list_head.has_next()
     }
 
+    #[cfg(feature = "offchain")]
     pub fn impact_quote_atoms_with_slot(
         &self,
         is_bid: bool,
@@ -294,6 +317,7 @@ impl<Fixed: DerefOrBorrow<MarketFixed>, Dynamic: DerefOrBorrow<[u8]>>
     /// only sees what is left; an order the remainder cannot cover is removed
     /// without moving anything. Checking each order against the full deposit
     /// instead would count the same balance once per order.
+    #[cfg(feature = "offchain")]
     fn is_unbacked_global_order(
         &self,
         resting_order: &RestingOrder,
@@ -339,6 +363,7 @@ impl<Fixed: DerefOrBorrow<MarketFixed>, Dynamic: DerefOrBorrow<[u8]>>
         &get_helper_seat(dynamic, index).get_value().trader
     }
 
+    #[cfg(feature = "offchain")]
     pub fn impact_base_atoms_with_slot(
         &self,
         is_bid: bool,
@@ -448,7 +473,7 @@ pub fn get_helper_seat(data: &[u8], index: DataIndex) -> &RBNode<ClaimedSeat> {
     get_helper::<RBNode<ClaimedSeat>>(data, index)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "offchain"))]
 mod global_backing_tests {
     use super::*;
     use crate::{

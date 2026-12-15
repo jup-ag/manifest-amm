@@ -1,13 +1,14 @@
-use std::cell::RefMut;
-
 use const_crypto::sha3::Keccak256;
-use hypertree::{Get, get_mut_helper};
-use solana_pubkey::Pubkey;
-
-use crate::{
-    quantities::GlobalAtoms,
-    state::{DynamicAccount, GlobalRefMut},
-    validation::GlobalTradeAccounts,
+#[cfg(feature = "offchain")]
+use {
+    crate::{
+        quantities::GlobalAtoms,
+        state::{DynamicAccount, GlobalRefMut},
+        validation::GlobalTradeAccounts,
+    },
+    hypertree::{Get, get_mut_helper},
+    solana_pubkey::Pubkey,
+    std::cell::RefMut,
 };
 
 pub trait TypeName {
@@ -28,6 +29,7 @@ pub const fn get_discriminant<T: TypeName>() -> u64 {
 /// Whether `resting_order_trader`'s global deposit can cover
 /// `desired_global_atoms` on top of `already_used_global_atoms`, the amount
 /// earlier fills in the same walk have already taken from it.
+#[cfg(feature = "offchain")]
 pub(crate) fn can_back_order<'a, 'info>(
     global_trade_accounts_opt: &'a Option<GlobalTradeAccounts<'a, 'info>>,
     resting_order_trader: &Pubkey,
@@ -61,6 +63,7 @@ pub(crate) fn can_back_order<'a, 'info>(
 }
 
 /// Generic get mutable dynamic account from the data bytes of the account.
+#[cfg(feature = "offchain")]
 pub fn get_mut_dynamic_account<'a, T: Get>(
     data: &'a mut RefMut<'_, &mut [u8]>,
 ) -> DynamicAccount<&'a mut T, &'a mut [u8]> {

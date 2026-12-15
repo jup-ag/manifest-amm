@@ -436,6 +436,46 @@ mod malformed {
         }
     }
 
+    /// The book with two free blocks appended, the head pointing at `head` blocks past the first.
+    fn book_with_free_list(head: usize) -> Vec<u8> {
+        let (mut market, _) = book();
+        let dynamic_len = market.len() - size_of::<MarketFixed>();
+        let first = dynamic_len as DataIndex;
+        let second = first + MARKET_BLOCK_SIZE as DataIndex;
+        market.resize(market.len() + 2 * MARKET_BLOCK_SIZE, 0);
+        let first_at = size_of::<MarketFixed>() + dynamic_len;
+        market[first_at..first_at + 4].copy_from_slice(&second.to_le_bytes());
+        let second_at = first_at + MARKET_BLOCK_SIZE;
+        market[second_at..second_at + 4].copy_from_slice(&NIL.to_le_bytes());
+        get_mut_helper::<MarketFixed>(&mut market, 0)
+            .set_free_list_head_for_test(first + (head * MARKET_BLOCK_SIZE) as DataIndex);
+        market
+    }
+
+    #[test]
+    fn free_blocks_are_counted_without_panicking_on_a_truncated_free_list() {
+        let two_free = book_with_free_list(0);
+        assert_eq!(
+            market_ref(&two_free).unwrap().checked_has_two_free_blocks(),
+            Ok(true)
+        );
+        let one_free = book_with_free_list(1);
+        assert_eq!(
+            market_ref(&one_free).unwrap().checked_has_two_free_blocks(),
+            Ok(false)
+        );
+        for len in size_of::<MarketFixed>()..two_free.len() {
+            let truncated = market_ref(&two_free[..len]).unwrap();
+            // The head is the second-to-last block and reads only once all of it is there.
+            let head_fits = len >= two_free.len() - MARKET_BLOCK_SIZE;
+            assert_eq!(
+                truncated.checked_has_two_free_blocks().is_ok(),
+                head_fits,
+                "len {len}"
+            );
+        }
+    }
+
     #[test]
     fn a_cycle_runs_out_of_reads() {
         let (mut market, global) = book();

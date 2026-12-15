@@ -165,6 +165,11 @@ impl MarketFixed {
             ..Default::default()
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_free_list_head_for_test(&mut self, free_list_head_index: DataIndex) {
+        self.free_list_head_index = free_list_head_index;
+    }
 }
 
 pub type BooksideReadOnly<'a> = RedBlackTreeReadOnly<'a, RestingOrder>;
@@ -213,6 +218,23 @@ impl<Fixed: DerefOrBorrow<MarketFixed>, Dynamic: DerefOrBorrow<[u8]>>
         let free_list_head: &FreeListNode<MarketUnusedFreeListPadding> =
             get_helper::<FreeListNode<MarketUnusedFreeListPadding>>(dynamic, free_list_head_index);
         free_list_head.has_next()
+    }
+
+    /// `has_two_free_blocks`, failing on a free-list head past the end of the data instead of
+    /// panicking.
+    pub fn checked_has_two_free_blocks(&self) -> Result<bool, ProgramError> {
+        let DynamicAccount { fixed, dynamic } = self.borrow_market();
+        let free_list_head_index: DataIndex = fixed.free_list_head_index;
+        if free_list_head_index == NIL {
+            return Ok(false);
+        }
+        let start = free_list_head_index as usize;
+        let next_index = start
+            .checked_add(size_of::<FreeListNode<MarketUnusedFreeListPadding>>())
+            .and_then(|end| dynamic.get(start..end))
+            .and_then(|node| node.first_chunk::<4>())
+            .ok_or(ProgramError::InvalidAccountData)?;
+        Ok(DataIndex::from_le_bytes(*next_index) != NIL)
     }
 
     #[cfg(feature = "offchain")]
